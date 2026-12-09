@@ -1,3 +1,4 @@
+/* 2026-12-09 今日提交：野火指南者蜂鸣器标准库代码（PA8 状态机 + SysTick 延时） */
 #include "stm32f10x.h"
 #include "misc.h"
 
