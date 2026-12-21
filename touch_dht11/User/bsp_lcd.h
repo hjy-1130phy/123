@@ -30,5 +30,7 @@ void LCD_DisplayChar(uint16_t x, uint16_t y, char ch, uint16_t color);
 void LCD_DrawPoint(uint16_t x, uint16_t y, uint16_t color);
 void LCD_FillRect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, uint16_t color);
 void LCD_DrawCross(uint16_t x, uint16_t y, uint16_t color);
+/* index: 0=陈, 1=杰 */
+void LCD_DisplayChinese(uint16_t x, uint16_t y, uint8_t index, uint16_t color);
 
 #endif /* __BSP_LCD_H */

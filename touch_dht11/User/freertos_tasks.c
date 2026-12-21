@@ -1,15 +1,16 @@
 /* ============================================================
- * FreeRTOS 任务层：把原来的功能模块拆成独立子任务
- *   TaskCmd     : 接收串口命令(1/2/3/4/5)并分发
- *   TaskLED     : 控制红灯 PB5
- *   TaskBeep    : 控制蜂鸣器 PA8
- *   TaskDHT11   : 每 2s 采集温湿度；被触摸/命令通知时立即采集
- *   TaskLCD     : 屏幕显示温湿度 + 触摸位置（纯英文）
- *   TaskTouch   : XPT2046 触摸屏检测，触摸时发坐标并触发采集
- * 通信：
- *   串口中断 -> cmdQueue -> TaskCmd -> LED/Beep/DHT11
- *   触摸屏 -> TaskTouch -> qTouch -> TaskLCD + 通知 DHT11
- *   TaskDHT11 -> qDht -> TaskLCD
+ * FreeRTOS 任务层 —— 两页触摸界面（学生信息 + 控制）
+ *   Page1 主页   : 姓名(陈杰)/学号/实时温湿度 + [NEXT] 按钮
+ *   Page2 控制页 : [LED ON][LED OFF][BEEP ON][BEEP OFF] + [BACK] 按钮
+ * 任务：
+ *   TaskCmd     串口命令 1/2/3/4/5 分发
+ *   TaskLED     红灯 PB5
+ *   TaskBeep    蜂鸣器 PA8
+ *   TaskDHT11   每 2s 采集温湿度
+ *   TaskTouch   XPT2046 触摸检测，判断按钮并通知界面刷新
+ *   TaskUI      两页界面绘制与刷新
+ * 通信：串口中断->g_cmdQueue->TaskCmd; 触摸->qTouch->TaskUI
+ *       TaskDHT11->qDht->TaskUI
  * ============================================================ */
 #include "stm32f10x.h"
 #include <stdio.h>
@@ -26,25 +27,147 @@
 #include "bsp_xpt2046.h"
 #include "freertos_tasks.h"
 
+/* ---------- 学生信息（在此修改） ---------- */
+#define STU_ID_STR   "249051191031"      /* 学号 */
+
 /* ---------- 队列句柄 ---------- */
-static QueueHandle_t qLed;     /* LED 命令：1 亮 / 0 灭 */
-static QueueHandle_t qBeep;    /* 蜂鸣器命令：1 响 / 0 停 */
-static QueueHandle_t qDht;     /* DHT11 数据 */
-static QueueHandle_t qTouch;   /* 触摸坐标 */
+static QueueHandle_t qLed;
+static QueueHandle_t qBeep;
+static QueueHandle_t qDht;
 
 /* ---------- 任务句柄 ---------- */
-static TaskHandle_t hCmd, hLed, hBeep, hDht, hLcd, hTouch;
+static TaskHandle_t hCmd, hLed, hBeep, hDht, hTouch, hUI;
 
-/* ---------- 屏幕显示布局（纯英文） ---------- */
-#define LCD_TITLE_Y     10
-#define LCD_TEMP_Y      45
-#define LCD_HUMI_Y      75
-#define LCD_TOUCH_Y     110
-#define LCD_COORD_Y     140
-#define LCD_CURSOR_Y0   180     /* 光标绘制区起始，避开文字 */
+/* ---------- 界面全局状态 ---------- */
+static volatile uint8_t g_page = 0;      /* 0=主页 1=控制页 */
+static volatile uint8_t g_led_on = 0;
+static volatile uint8_t g_beep_on = 0;
+
+/* ---------- 按钮定义 ----------
+ * 屏幕逻辑坐标：x ∈ [0,239]（字符横向），y ∈ [0,319]（字符纵向），
+ * 与 XPT2046 触摸映射一致（ReadXY 已把 x 映射到 0..239、y 到 0..319）。
+ */
+typedef struct {
+    uint16_t x0, y0, x1, y1;
+    uint8_t  id;
+} Button_TypeDef;
+
+/* 按钮 ID */
+#define BTN_NONE      0
+#define BTN_NEXT      1
+#define BTN_LED_ON    2
+#define BTN_LED_OFF   3
+#define BTN_BEEP_ON   4
+#define BTN_BEEP_OFF  5
+#define BTN_BACK      6
+
+/* Page1 按钮：NEXT（底部） */
+static const Button_TypeDef btn_page1[] = {
+    { 150, 260, 230, 296, BTN_NEXT },
+};
+#define BTN_PAGE1_N  (sizeof(btn_page1) / sizeof(btn_page1[0]))
+
+/* Page2 按钮：4个控制 + BACK */
+static const Button_TypeDef btn_page2[] = {
+    {  10,  60, 115,  96, BTN_LED_ON   },
+    { 125,  60, 230,  96, BTN_LED_OFF  },
+    {  10, 120, 115, 156, BTN_BEEP_ON  },
+    { 125, 120, 230, 156, BTN_BEEP_OFF },
+    {  70, 250, 170, 286, BTN_BACK     },
+};
+#define BTN_PAGE2_N  (sizeof(btn_page2) / sizeof(btn_page2[0]))
+
+/* ---------- 画一个按钮（矩形 + 文字） ---------- */
+static void UI_DrawButton(const Button_TypeDef *b, const char *label,
+                          uint16_t bg, uint16_t fg)
+{
+    uint8_t len = 0;
+    uint16_t tx, ty;
+    const char *p = label;
+
+    LCD_FillRect(b->x0, b->y0, b->x1, b->y1, bg);
+    while (*p++) len++;
+    /* 字符宽8、高16，居中 */
+    tx = b->x0 + (uint16_t)(((b->x1 - b->x0 + 1) - len * 8) / 2);
+    ty = b->y0 + (uint16_t)(((b->y1 - b->y0 + 1) - 16) / 2);
+    LCD_DisplayString(tx, ty, label, fg);
+}
+
+/* ---------- 命中检测：坐标落在哪个按钮 ---------- */
+static uint8_t UI_HitButton(uint8_t page, uint16_t x, uint16_t y)
+{
+    uint8_t i;
+    const Button_TypeDef *arr;
+    uint8_t n;
+
+    if (page == 0)
+    {
+        arr = btn_page1;
+        n = BTN_PAGE1_N;
+    }
+    else
+    {
+        arr = btn_page2;
+        n = BTN_PAGE2_N;
+    }
+
+    for (i = 0; i < n; i++)
+    {
+        if (x >= arr[i].x0 && x <= arr[i].x1 &&
+            y >= arr[i].y0 && y <= arr[i].y1)
+        {
+            return arr[i].id;
+        }
+    }
+    return BTN_NONE;
+}
+
+/* ---------- 绘制主页 ---------- */
+static void UI_DrawPage1(int16_t temp, uint8_t humi)
+{
+    char line[32];
+
+    LCD_Clear(LCD_COLOR_BLACK);
+
+    /* 姓名：陈杰（中文），学号 */
+    LCD_DisplayString(10, 10, "NAME:", LCD_COLOR_CYAN);
+    LCD_DisplayChinese(70, 8, 0, LCD_COLOR_WHITE);   /* 陈 */
+    LCD_DisplayChinese(88, 8, 1, LCD_COLOR_WHITE);   /* 杰 */
+    LCD_DisplayString(10, 32, "ID:", LCD_COLOR_CYAN);
+    LCD_DisplayString(10, 50, STU_ID_STR, LCD_COLOR_WHITE);
+
+    /* 温湿度 */
+    sprintf(line, "TEMP: %d C", temp);
+    LCD_DisplayString(10, 90, line, LCD_COLOR_YELLOW);
+    sprintf(line, "HUMI: %d %%", humi);
+    LCD_DisplayString(10, 118, line, LCD_COLOR_GREEN);
+
+    LCD_DisplayString(10, 150, "DHT11 + XPT2046", LCD_COLOR_CYAN);
+
+    /* NEXT 按钮 */
+    UI_DrawButton(&btn_page1[0], "NEXT>", LCD_COLOR_BLUE, LCD_COLOR_WHITE);
+}
+
+/* ---------- 绘制控制页 ---------- */
+static void UI_DrawPage2(void)
+{
+    LCD_Clear(LCD_COLOR_BLACK);
+
+    LCD_DisplayString(10, 8, "CONTROL PANEL", LCD_COLOR_CYAN);
+
+    UI_DrawButton(&btn_page2[0], "LED ON",  LCD_COLOR_GREEN, LCD_COLOR_BLACK);
+    UI_DrawButton(&btn_page2[1], "LED OFF", LCD_COLOR_RED,   LCD_COLOR_WHITE);
+    UI_DrawButton(&btn_page2[2], "BEEP ON", LCD_COLOR_GREEN, LCD_COLOR_BLACK);
+    UI_DrawButton(&btn_page2[3], "BEEP OFF",LCD_COLOR_RED,   LCD_COLOR_WHITE);
+    UI_DrawButton(&btn_page2[4], "BACK",    LCD_COLOR_BLUE,  LCD_COLOR_WHITE);
+
+    /* 当前状态 */
+    LCD_DisplayString(10, 145, g_led_on  ? "LED:ON"  : "LED:OFF",  LCD_COLOR_YELLOW);
+    LCD_DisplayString(10, 163, g_beep_on ? "BEEP:ON" : "BEEP:OFF", LCD_COLOR_YELLOW);
+}
 
 /* ============================================================
- * 任务1：命令任务 —— 从 g_cmdQueue 取串口字节并分发
+ * 任务1：命令任务
  * ============================================================ */
 static void TaskCmd(void *arg)
 {
@@ -58,23 +181,19 @@ static void TaskCmd(void *arg)
         {
             switch (cmd)
             {
-                case '1':                       /* 红灯亮 */
-                    on = 1;
-                    xQueueSend(qLed, &on, 0);
+                case '1':
+                    on = 1; xQueueSend(qLed, &on, 0); g_led_on = 1;
                     break;
-                case '2':                       /* 红灯灭 */
-                    on = 0;
-                    xQueueSend(qLed, &on, 0);
+                case '2':
+                    on = 0; xQueueSend(qLed, &on, 0); g_led_on = 0;
                     break;
-                case '3':                       /* 蜂鸣器响 */
-                    on = 1;
-                    xQueueSend(qBeep, &on, 0);
+                case '3':
+                    on = 1; xQueueSend(qBeep, &on, 0); g_beep_on = 1;
                     break;
-                case '4':                       /* 蜂鸣器停 */
-                    on = 0;
-                    xQueueSend(qBeep, &on, 0);
+                case '4':
+                    on = 0; xQueueSend(qBeep, &on, 0); g_beep_on = 0;
                     break;
-                case '5':                       /* 立即采集一次温湿度 */
+                case '5':
                     xTaskNotifyGive(hDht);
                     break;
                 default:
@@ -85,7 +204,7 @@ static void TaskCmd(void *arg)
 }
 
 /* ============================================================
- * 任务2：LED 任务 —— 阻塞等待 LED 命令
+ * 任务2：LED 任务
  * ============================================================ */
 static void TaskLED(void *arg)
 {
@@ -96,20 +215,13 @@ static void TaskLED(void *arg)
     {
         if (xQueueReceive(qLed, &on, portMAX_DELAY) == pdTRUE)
         {
-            if (on)
-            {
-                LED_RED_ON();
-            }
-            else
-            {
-                LED_RED_OFF();
-            }
+            if (on) LED_RED_ON(); else LED_RED_OFF();
         }
     }
 }
 
 /* ============================================================
- * 任务3：蜂鸣器任务 —— 阻塞等待蜂鸣器命令
+ * 任务3：蜂鸣器任务
  * ============================================================ */
 static void TaskBeep(void *arg)
 {
@@ -120,158 +232,88 @@ static void TaskBeep(void *arg)
     {
         if (xQueueReceive(qBeep, &on, portMAX_DELAY) == pdTRUE)
         {
-            if (on)
-            {
-                BEEP_ON();
-            }
-            else
-            {
-                BEEP_OFF();
-            }
+            if (on) BEEP_ON(); else BEEP_OFF();
         }
     }
 }
 
 /* ============================================================
- * 任务4：DHT11 任务 —— 每 2s 自动采集；收到通知则立即采集
+ * 任务4：DHT11 任务
  * ============================================================ */
 static void TaskDHT11(void *arg)
 {
     DHT11_Data_TypeDef dht;
     (void)arg;
 
-    /* DHT11 上电后需等 2s 稳定 */
     vTaskDelay(pdMS_TO_TICKS(2000));
 
     while (1)
     {
         if (DHT11_ReadData(&dht) == 0)
         {
-            /* 把最近一次数据发给屏幕任务（覆盖旧数据） */
             xQueueOverwrite(qDht, &dht);
         }
         else
         {
             USART_SendString("DHT11 read error\r\n");
         }
-
-        /* 等 2s，或收到命令/触摸通知后立即重写 */
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
     }
 }
 
 /* ============================================================
- * 任务5：屏幕任务 —— 显示温湿度 + 触摸坐标（纯英文）
- * ============================================================ */
-static void TaskLCD(void *arg)
-{
-    DHT11_Data_TypeDef dht;
-    XPT2046_Coord_TypeDef tp;
-    char line[40];
-    int16_t temp;
-    uint8_t have_dht = 0;
-    uint8_t have_touch = 0;
-    uint16_t last_x = 0, last_y = 0;
-    uint8_t cursor_on = 0;
-    (void)arg;
-
-    /* 上电静态标题 */
-    LCD_DisplayString(8, LCD_TITLE_Y,  "DHT11 + XPT2046",   LCD_COLOR_CYAN);
-    LCD_DisplayString(8, LCD_TOUCH_Y,   "TOUCH PANEL DEMO",  LCD_COLOR_WHITE);
-    LCD_DisplayString(8, LCD_COORD_Y,   "TP: --",            LCD_COLOR_MAGENTA);
-
-    while (1)
-    {
-        uint8_t redraw = 0;
-
-        /* 收温湿度数据 */
-        if (xQueueReceive(qDht, &dht, 0) == pdTRUE)
-        {
-            have_dht = 1;
-            redraw = 1;
-        }
-
-        /* 收触摸坐标 */
-        if (xQueueReceive(qTouch, &tp, 0) == pdTRUE)
-        {
-            have_touch = 1;
-            redraw = 1;
-            USART_SendString("TOUCH\r\n");
-        }
-
-        if (redraw)
-        {
-            /* 先清除旧光标（用黑色重画十字） */
-            if (cursor_on)
-            {
-                LCD_DrawCross(last_x, last_y, LCD_COLOR_BLACK);
-            }
-
-            /* 刷新温湿度文字区 */
-            if (have_dht)
-            {
-                temp = dht.temp_int;
-                if (dht.temp_dec & 0x80)
-                {
-                    temp = -temp;               /* Bit7=1 为负温 */
-                }
-                sprintf(line, "TEMP: %d C", temp);
-                LCD_DisplayString(8, LCD_TEMP_Y, line, LCD_COLOR_YELLOW);
-                sprintf(line, "HUMI: %d %%", dht.humi_int);
-                LCD_DisplayString(8, LCD_HUMI_Y, line, LCD_COLOR_GREEN);
-            }
-
-            /* 刷新坐标文字 */
-            if (have_touch)
-            {
-                sprintf(line, "TP: X=%u Y=%u", (unsigned)tp.x, (unsigned)tp.y);
-                LCD_DisplayString(8, LCD_COORD_Y, line, LCD_COLOR_MAGENTA);
-
-                /* 画新光标：限制在光标绘制区，避免盖住文字 */
-                last_x = tp.x;
-                last_y = tp.y;
-                if (last_y < LCD_CURSOR_Y0)
-                {
-                    last_y = LCD_CURSOR_Y0;
-                }
-                LCD_DrawCross(last_x, last_y, LCD_COLOR_RED);
-                cursor_on = 1;
-            }
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-}
-
-/* ============================================================
- * 任务6：触摸任务 —— 检测 XPT2046，按下时读坐标并发给屏幕/触发采集
+ * 任务5：触摸任务 —— 检测按下，判断按钮，执行动作
  * ============================================================ */
 static void TaskTouch(void *arg)
 {
     XPT2046_Coord_TypeDef tp;
     uint8_t last_state = 0;
-    char line[32];
+    uint8_t btn;
+    uint8_t on;
     (void)arg;
 
     while (1)
     {
         uint8_t pressed = XPT2046_IsTouched();
 
-        /* 下降沿：刚按下 */
         if (pressed && !last_state)
         {
             vTaskDelay(pdMS_TO_TICKS(20));      /* 消抖 */
             XPT2046_ReadXY(&tp);
 
-            /* 发坐标给屏幕任务（覆盖旧值） */
-            xQueueOverwrite(qTouch, &tp);
+            btn = UI_HitButton(g_page, tp.x, tp.y);
+            switch (btn)
+            {
+                case BTN_NEXT:
+                    g_page = 1;
+                    USART_SendString("PAGE: CONTROL\r\n");
+                    break;
+                case BTN_BACK:
+                    g_page = 0;
+                    USART_SendString("PAGE: MAIN\r\n");
+                    break;
+                case BTN_LED_ON:
+                    on = 1; xQueueSend(qLed, &on, 0); g_led_on = 1;
+                    USART_SendString("LED ON\r\n");
+                    break;
+                case BTN_LED_OFF:
+                    on = 0; xQueueSend(qLed, &on, 0); g_led_on = 0;
+                    USART_SendString("LED OFF\r\n");
+                    break;
+                case BTN_BEEP_ON:
+                    on = 1; xQueueSend(qBeep, &on, 0); g_beep_on = 1;
+                    USART_SendString("BEEP ON\r\n");
+                    break;
+                case BTN_BEEP_OFF:
+                    on = 0; xQueueSend(qBeep, &on, 0); g_beep_on = 0;
+                    USART_SendString("BEEP OFF\r\n");
+                    break;
+                default:
+                    break;
+            }
 
-            /* 通知 DHT11 立即采集刷新温湿度 */
-            xTaskNotifyGive(hDht);
-
-            sprintf(line, "TP raw X=%u Y=%u\r\n",
-                    (unsigned)tp.raw_x, (unsigned)tp.raw_y);
-            USART_SendString(line);
+            /* 通知界面任务刷新 */
+            xTaskNotifyGive(hUI);
         }
 
         last_state = pressed;
@@ -280,14 +322,61 @@ static void TaskTouch(void *arg)
 }
 
 /* ============================================================
- * 启动：创建队列 -> 初始化外设 -> 创建任务 -> 启动调度器
+ * 任务6：界面任务 —— 维护两页显示
+ * ============================================================ */
+static void TaskUI(void *arg)
+{
+    DHT11_Data_TypeDef dht;
+    int16_t temp = 0;
+    uint8_t humi = 0;
+    uint8_t last_page = 0xFF;   /* 强制首次绘制 */
+    (void)arg;
+
+    while (1)
+    {
+        uint8_t redraw = 0;
+
+        if (xQueueReceive(qDht, &dht, 0) == pdTRUE)
+        {
+            temp = dht.temp_int;
+            if (dht.temp_dec & 0x80) temp = -temp;
+            humi = dht.humi_int;
+            redraw = 1;
+        }
+
+        /* 等待触摸通知（最多 500ms 轮询一次，便于响应页面切换命令） */
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)) > 0)
+        {
+            redraw = 1;
+        }
+
+        if (g_page != last_page)
+        {
+            last_page = g_page;
+            redraw = 1;
+        }
+
+        if (redraw)
+        {
+            if (g_page == 0)
+            {
+                UI_DrawPage1(temp, humi);
+            }
+            else
+            {
+                UI_DrawPage2();
+            }
+        }
+    }
+}
+
+/* ============================================================
+ * 启动
  * ============================================================ */
 void FreeRTOS_Tasks_Start(void)
 {
-    /* FreeRTOS Cortex-M3 要求 4 位全作抢占优先级（Group 4） */
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
 
-    /* 外设初始化（在调度器启动前做一次） */
     LED_GPIO_Config();
     BEEP_GPIO_Config();
     USART_Config();
@@ -295,27 +384,23 @@ void FreeRTOS_Tasks_Start(void)
     LCD_Init();
     XPT2046_Init();
 
-    /* 创建队列 */
     g_cmdQueue = xQueueCreate(8, sizeof(uint8_t));
     qLed       = xQueueCreate(2, sizeof(uint8_t));
     qBeep      = xQueueCreate(2, sizeof(uint8_t));
     qDht       = xQueueCreate(1, sizeof(DHT11_Data_TypeDef));
-    qTouch     = xQueueCreate(1, sizeof(XPT2046_Coord_TypeDef));
 
-    /* 创建任务（优先级：命令 4 > DHT11/触摸 3 > LCD 2 > LED/蜂鸣器 1） */
+    /* 优先级：命令4 > DHT11/触摸3 > UI2 > LED/蜂鸣器1 */
     xTaskCreate(TaskCmd,  "Cmd",   128, NULL, 4, &hCmd);
     xTaskCreate(TaskDHT11,"DHT11", 192, NULL, 3, &hDht);
     xTaskCreate(TaskTouch,"Touch", 192, NULL, 3, &hTouch);
-    xTaskCreate(TaskLCD,  "LCD",   192, NULL, 2, &hLcd);
+    xTaskCreate(TaskUI,   "UI",    256, NULL, 2, &hUI);
     xTaskCreate(TaskLED,  "LED",   128, NULL, 1, &hLed);
     xTaskCreate(TaskBeep, "Beep",  128, NULL, 1, &hBeep);
 
     USART_SendString("reset\r\n");
 
-    /* 启动调度器，不再返回 */
     vTaskStartScheduler();
 
-    /* 若堆空间不足导致调度器启动失败，会到这里 */
     while (1)
     {
     }

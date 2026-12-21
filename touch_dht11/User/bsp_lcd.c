@@ -1,6 +1,7 @@
 #include "bsp_lcd.h"
 #include "bsp_delay_sw.h"
 #include "font_8x16.h"
+#include "cn_font.h"
 
 /* ---------- 底层：FSMC 读写 ---------- */
 static void LCD_WriteCmd(uint16_t cmd)
@@ -206,6 +207,35 @@ void LCD_DisplayString(uint16_t x, uint16_t y, const char *str, uint16_t color)
             y += 16;
         }
         str++;
+    }
+}
+
+/* 显示一个 16x16 汉字（index: 0=陈, 1=杰） */
+void LCD_DisplayChinese(uint16_t x, uint16_t y, uint8_t index, uint16_t color)
+{
+    uint8_t row, col;
+    const unsigned char *p;
+
+    if (index > 1)
+    {
+        return;
+    }
+    p = g_cn_font[index];
+
+    LCD_SetWindow(x, y, x + 15, y + 15);
+    for (row = 0; row < 16; row++)
+    {
+        for (col = 0; col < 16; col++)
+        {
+            if (p[row * 2 + (col >> 3)] & (0x80 >> (col & 0x07)))
+            {
+                LCD_WriteData(color);
+            }
+            else
+            {
+                LCD_WriteData(LCD_COLOR_BLACK);
+            }
+        }
     }
 }
 
